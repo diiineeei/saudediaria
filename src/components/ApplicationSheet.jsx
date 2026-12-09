@@ -59,7 +59,7 @@ export default function ApplicationSheet({ application: a, onClose, onSaved, onD
             </label>
 
             <div className="mb-3 grid grid-cols-4 gap-1.5">
-                {INSULIN_MOMENTS.map((m) => (
+                {INSULIN_MOMENTS.filter((m) => m.meal || m.key === "23h" || m.key === a.moment).map((m) => (
                     <button
                         key={m.key}
                         type="button"

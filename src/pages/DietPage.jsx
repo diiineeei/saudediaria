@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import { AVOID, DIET_SOURCE, FOOD_GROUPS, GUIDELINES, MEALS, SWEETENERS, groupById, mealOption, nextMealId, optionCount, searchFood } from "../lib/diet";
-import { INSULIN_MOMENT_BY_KEY } from "../lib/insulin";
+import { INSULIN_MOMENT_BY_KEY, nightMoment } from "../lib/insulin";
 import usePrescription from "../lib/usePrescription";
 
 const TABS = [
@@ -154,7 +154,11 @@ export default function DietPage() {
                                 const isCurrent = meal.id === current;
                                 const insulinMoment = meal.insulin && INSULIN_MOMENT_BY_KEY[meal.insulin];
                                 const rapidaHere = rapida?.scales?.[meal.insulin]?.length;
-                                const basalHere = basal?.doses?.find((d) => d.moment === (meal.insulin || meal.basalReminder));
+                                // Lembrete da basal: no momento da refeição ou no horário da noite da receita (23h na atual).
+                                const nightKey = meal.basalReminder ? nightMoment(prescription) : null;
+                                const basalKey = meal.insulin || nightKey;
+                                const basalHere = basal?.doses?.find((d) => d.moment === basalKey);
+                                const basalByGlucose = !basalHere && basalKey && basal?.scales?.[basalKey]?.length > 0;
                                 const total = optionCount(meal);
                                 const chosen = options[meal.id] || 0;
                                 const items = mealOption(meal, chosen);
@@ -194,7 +198,7 @@ export default function DietPage() {
                                             </div>
                                         </header>
 
-                                        {(meal.measure || insulinMoment || basalHere) && (
+                                        {(meal.measure || insulinMoment || basalHere || basalByGlucose) && (
                                             <div className="mx-4 mt-2 flex flex-wrap gap-1.5 text-[11px] font-semibold">
                                                 {meal.measure && (
                                                     <span className="rounded-full bg-rose-50 px-2 py-0.5 text-rose-700 dark:bg-rose-500/10 dark:text-rose-300">
@@ -209,7 +213,13 @@ export default function DietPage() {
                                                 ) : null}
                                                 {basalHere ? (
                                                     <span className="rounded-full bg-violet-100 px-2 py-0.5 text-violet-700 dark:bg-violet-500/15 dark:text-violet-300">
-                                                        💉 {basal.name} {basalHere.units} un{meal.basalReminder ? " às 22h" : ""}
+                                                        💉 {basal.name} {basalHere.units} un{nightKey ? ` às ${nightKey}` : ""}
+                                                    </span>
+                                                ) : null}
+                                                {basalByGlucose ? (
+                                                    <span className="rounded-full bg-violet-100 px-2 py-0.5 text-violet-700 dark:bg-violet-500/15 dark:text-violet-300">
+                                                        💉 {basal.name}
+                                                        {nightKey ? ` às ${nightKey}` : ""}, conforme a glicemia
                                                     </span>
                                                 ) : null}
                                             </div>
