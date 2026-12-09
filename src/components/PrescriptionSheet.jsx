@@ -2,7 +2,7 @@ import { useState } from "react";
 import BottomSheet from "./BottomSheet";
 import Spinner from "./Spinner";
 import { formatDateBR } from "../lib/glucose";
-import { INSULIN_MOMENTS, savePrescription } from "../lib/insulin";
+import { INSULIN_MOMENTS, nightMoment, savePrescription } from "../lib/insulin";
 
 const MEALS = INSULIN_MOMENTS.filter((m) => m.meal);
 
@@ -23,6 +23,20 @@ const toForm = (p) => {
     return {
         basalName: base.basal?.name || "",
         basal: Object.fromEntries(INSULIN_MOMENTS.map((m) => [m.key, num(base.basal?.doses?.find((d) => d.moment === m.key)?.units)])),
+        // Doses da basal conforme a glicemia (ex.: NPH às 23h), com orientação e insulina extra por faixa.
+        basalScales: Object.fromEntries(
+            INSULIN_MOMENTS.map((m) => [
+                m.key,
+                (base.basal?.scales?.[m.key] || []).map((f) => ({
+                    min: num(f.min),
+                    max: num(f.max),
+                    units: num(f.units),
+                    note: f.note || "",
+                    extraName: f.extra?.name || "",
+                    extraUnits: num(f.extra?.units),
+                })),
+            ]),
+        ),
         rapidaName: base.rapida?.name || "",
         minutesBefore: num(base.rapida?.minutesBefore ?? 15),
         scales: Object.fromEntries(
@@ -43,6 +57,20 @@ const fromForm = (f) => ({
             moment: m.key,
             units: Number(f.basal[m.key]),
         })),
+        scales: Object.fromEntries(
+            INSULIN_MOMENTS.map((m) => [
+                m.key,
+                f.basalScales[m.key]
+                    .filter((r) => r.min !== "" && r.max !== "" && r.units !== "")
+                    .map((r) => ({
+                        min: Number(r.min),
+                        max: Number(r.max),
+                        units: Number(r.units),
+                        ...(r.note.trim() ? { note: r.note.trim() } : {}),
+                        ...(r.extraName.trim() && Number(r.extraUnits) > 0 ? { extra: { name: r.extraName.trim(), units: Number(r.extraUnits) } } : {}),
+                    })),
+            ]).filter(([, rows]) => rows.length),
+        ),
     },
     rapida: {
         name: f.rapidaName.trim(),
@@ -80,6 +108,26 @@ export default function PrescriptionSheet({ prescription, onClose, onSaved }) {
         }));
     const addRow = (meal) => setForm((f) => ({ ...f, scales: { ...f.scales, [meal]: [...f.scales[meal], { min: "", max: "", units: "" }] } }));
     const removeRow = (meal, i) => setForm((f) => ({ ...f, scales: { ...f.scales, [meal]: f.scales[meal].filter((_, j) => j !== i) } }));
+    const setBasalRow = (key, i, field, value) =>
+        setForm((f) => ({
+            ...f,
+            basalScales: {
+                ...f.basalScales,
+                [key]: f.basalScales[key].map((r, j) =>
+                    j === i ? { ...r, [field]: ["note", "extraName"].includes(field) ? value : value === "" ? "" : Number(value) } : r,
+                ),
+            },
+        }));
+    const addBasalRow = (key) =>
+        setForm((f) => ({
+            ...f,
+            basalScales: { ...f.basalScales, [key]: [...f.basalScales[key], { min: "", max: "", units: "", note: "", extraName: "", extraUnits: "" }] },
+        }));
+    const removeBasalRow = (key, i) => setForm((f) => ({ ...f, basalScales: { ...f.basalScales, [key]: f.basalScales[key].filter((_, j) => j !== i) } }));
+    // Momentos da basal no formulário: refeições + horário da noite da receita (+ algum que já tenha valor).
+    const night = nightMoment(prescription);
+    const basalMoments = INSULIN_MOMENTS.filter((m) => m.meal || m.key === night || form.basal[m.key] !== "" || form.basalScales[m.key].length);
+    const basalScaleMoments = INSULIN_MOMENTS.filter((m) => m.key === night || form.basalScales[m.key].length);
 
     const save = async () => {
         setBusy(true);
@@ -121,6 +169,30 @@ export default function PrescriptionSheet({ prescription, onClose, onSaved }) {
                                         </li>
                                     ))}
                                 </ul>
+                            </div>
+                        )}
+
+                        {Object.keys(p.basal?.scales || {}).length > 0 && (
+                            <div>
+                                {!p.basal?.doses?.length && <p className="mb-1 font-bold text-gray-900 dark:text-white">{p.basal.name || "Insulina basal"}</p>}
+                                {INSULIN_MOMENTS.filter((m) => p.basal.scales[m.key]?.length).map((m) => (
+                                    <div key={m.key} className="mb-2">
+                                        <p className="mb-1 text-xs font-semibold text-gray-500">{m.label}, conforme a glicemia</p>
+                                        <ul className="space-y-1">
+                                            {p.basal.scales[m.key].map((f) => (
+                                                <li key={`${f.min}-${f.max}`} className="rounded-lg bg-violet-50 px-3 py-2 dark:bg-violet-500/10">
+                                                    <div className="flex justify-between gap-2">
+                                                        <span>{f.min <= 0 ? `abaixo de ${f.max + 1}` : `${f.min} a ${f.max}`} mg/dL</span>
+                                                        <strong>
+                                                            {f.units} un{f.extra ? ` + ${f.extra.units} un de ${f.extra.name}` : ""}
+                                                        </strong>
+                                                    </div>
+                                                    {f.note && <p className="mt-0.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300">🍎 {f.note}</p>}
+                                                </li>
+                                            ))}
+                                        </ul>
+                                    </div>
+                                ))}
                             </div>
                         )}
 
@@ -169,7 +241,7 @@ export default function PrescriptionSheet({ prescription, onClose, onSaved }) {
                             <legend className="mb-2 font-bold text-gray-900 dark:text-white">Insulina basal (dose fixa)</legend>
                             <input className={`${input} mb-2 text-left`} placeholder="Nome (ex.: Novolin N)" value={form.basalName} onChange={(e) => set({ basalName: e.target.value })} />
                             <div className="grid grid-cols-4 gap-2">
-                                {INSULIN_MOMENTS.map((m) => (
+                                {basalMoments.map((m) => (
                                     <label key={m.key} className="block text-center">
                                         <span className="mb-1 block text-[11px] font-semibold text-gray-500">{m.short}</span>
                                         <input
@@ -183,6 +255,36 @@ export default function PrescriptionSheet({ prescription, onClose, onSaved }) {
                                     </label>
                                 ))}
                             </div>
+                        </fieldset>
+
+                        <fieldset>
+                            <legend className="mb-2 font-bold text-gray-900 dark:text-white">Insulina basal conforme a glicemia</legend>
+                            <p className="mb-2 text-xs text-gray-500">Use quando a dose depende da glicemia (ex.: NPH às 23h). "De" 0 = abaixo do "até".</p>
+                            {basalScaleMoments.map((m) => (
+                                <div key={m.key} className="mb-3">
+                                    <p className="mb-1 text-xs font-semibold text-gray-500">{m.label} — glicemia de / até → unidades</p>
+                                    {form.basalScales[m.key].map((r, i) => (
+                                        <div key={i} className="mb-2 rounded-lg border border-gray-200 p-1.5 dark:border-gray-600">
+                                            <div className="mb-1 grid grid-cols-[1fr_1fr_1fr_auto] items-center gap-1">
+                                                <input type="number" inputMode="numeric" aria-label="de" className={input} value={r.min} onChange={(e) => setBasalRow(m.key, i, "min", e.target.value)} />
+                                                <input type="number" inputMode="numeric" aria-label="até" className={input} value={r.max} onChange={(e) => setBasalRow(m.key, i, "max", e.target.value)} />
+                                                <input type="number" inputMode="decimal" aria-label="unidades" className={`${input} font-bold`} value={r.units} onChange={(e) => setBasalRow(m.key, i, "units", e.target.value)} />
+                                                <button type="button" onClick={() => removeBasalRow(m.key, i)} className="h-10 w-10 rounded-lg text-lg text-rose-600" aria-label="Remover faixa">
+                                                    ×
+                                                </button>
+                                            </div>
+                                            <input className={`${input} mb-1 text-left text-sm font-normal`} placeholder="Orientação (ex.: Comer 1 fruta)" value={r.note} onChange={(e) => setBasalRow(m.key, i, "note", e.target.value)} />
+                                            <div className="grid grid-cols-[1fr_5rem] gap-1">
+                                                <input className={`${input} text-left text-sm font-normal`} placeholder="Insulina extra (ex.: Fiasp)" value={r.extraName} onChange={(e) => setBasalRow(m.key, i, "extraName", e.target.value)} />
+                                                <input type="number" inputMode="decimal" aria-label="unidades extra" placeholder="un" className={input} value={r.extraUnits} onChange={(e) => setBasalRow(m.key, i, "extraUnits", e.target.value)} />
+                                            </div>
+                                        </div>
+                                    ))}
+                                    <button type="button" onClick={() => addBasalRow(m.key)} className="mt-1 min-h-[36px] text-xs font-semibold text-google-blue dark:text-google-blue-light">
+                                        ＋ faixa
+                                    </button>
+                                </div>
+                            ))}
                         </fieldset>
 
                         <fieldset>

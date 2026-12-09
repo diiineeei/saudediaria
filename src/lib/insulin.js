@@ -9,50 +9,77 @@ export const INSULIN_MOMENTS = [
     { key: "antes_almoco", label: "Antes do almoço", short: "Almoço", icon: "🍽️", meal: "almoço" },
     { key: "antes_jantar", label: "Antes do jantar", short: "Jantar", icon: "🌙", meal: "jantar" },
     { key: "22h", label: "Às 22h", short: "22h", icon: "🛏️", meal: null },
+    { key: "23h", label: "Às 23h", short: "23h", icon: "🛏️", meal: null },
 ];
+const NIGHT_KEYS = ["23h", "22h"];
+
+/** Horário da dose da noite usado pela receita (23h ou 22h; padrão 22h). */
+export const nightMoment = (prescription) => {
+    const used = new Set([
+        ...(prescription?.basal?.doses || []).map((d) => d.moment),
+        ...Object.keys(prescription?.basal?.scales || {}),
+    ]);
+    return NIGHT_KEYS.find((k) => used.has(k)) || "22h";
+};
+
+/** Momentos mostrados na calculadora: café, almoço, jantar e o horário da noite da receita. */
+export const momentsFor = (prescription) => {
+    const night = nightMoment(prescription);
+    return INSULIN_MOMENTS.filter((m) => m.meal || m.key === night);
+};
 export const INSULIN_MOMENT_BY_KEY = Object.fromEntries(INSULIN_MOMENTS.map((m) => [m.key, m]));
 
 /** Momento provável pelo horário atual (só pré-seleciona; ela pode trocar). */
-export const momentForNow = (date = new Date()) => {
+export const momentForNow = (date = new Date(), night = "22h") => {
     const mins = date.getHours() * 60 + date.getMinutes();
     if (mins >= 4 * 60 && mins < 10 * 60 + 30) return "antes_cafe";
     if (mins >= 10 * 60 + 30 && mins < 16 * 60) return "antes_almoco";
     if (mins >= 16 * 60 && mins < 21 * 60) return "antes_jantar";
-    return "22h";
+    return night;
 };
 
 const fmtUnits = (n) => (Number.isInteger(n) ? String(n) : String(n).replace(".", ","));
 export const formatUnits = (n) => `${fmtUnits(n)} ${n === 1 ? "unidade" : "unidades"}`;
 
 /**
+ * Procura a faixa da receita para a glicemia.
+ * { status: "ok", units, range } — dentro de uma faixa (range pode ter note e extra);
+ * { status: "below" | "above" | "gap", min, max } — fora da tabela (a receita não indica dose);
+ * { status: "missing" } — sem glicemia.
+ */
+export function doseFromScale(scale, glucose) {
+    const g = Number(glucose);
+    if (glucose === "" || glucose === null || glucose === undefined || !Number.isFinite(g) || g <= 0) return { status: "missing" };
+    const range = scale.find((f) => g >= f.min && g <= f.max);
+    const min = scale[0].min;
+    const max = scale[scale.length - 1].max;
+    if (range) return { status: "ok", units: range.units, range };
+    if (g < min) return { status: "below", min, max };
+    if (g > max) return { status: "above", min, max };
+    return { status: "gap", min, max }; // valor entre faixas (ex.: decimal)
+}
+
+const sortedScale = (scale) => [...(scale || [])].sort((a, b) => a.min - b.min);
+
+/**
  * Calcula as doses da receita para um momento.
- * - basal: dose fixa do momento (ou null se a receita não tiver)
- * - rapida: { status: "ok", units, range } quando a glicemia cai numa faixa da receita;
- *           { status: "below" | "above", min, max } fora da tabela (a receita não indica dose);
- *           { status: "missing" } sem glicemia; null se a receita não tiver rápida nesse momento.
+ * - rapida: resultado de doseFromScale, ou null se a receita não tiver rápida nesse momento;
+ * - basal: { status: "fixed", units } para dose fixa, resultado de doseFromScale quando a dose
+ *   depende da glicemia, ou null se a receita não tiver basal nesse momento;
+ * - needsGlucose: se alguma dose do momento depende da glicemia.
  */
 export function calculateDoses(prescription, moment, glucose) {
-    if (!prescription) return { basal: null, rapida: null };
-    const basalDose = prescription.basal?.doses?.find((d) => d.moment === moment);
-    const scale = [...(prescription.rapida?.scales?.[moment] || [])].sort((a, b) => a.min - b.min);
+    if (!prescription) return { basal: null, rapida: null, rapidaScale: [], basalScale: [], needsGlucose: false };
+    const rapidaScale = sortedScale(prescription.rapida?.scales?.[moment]);
+    const basalScale = sortedScale(prescription.basal?.scales?.[moment]);
+    const fixed = prescription.basal?.doses?.find((d) => d.moment === moment);
 
-    let rapida = null;
-    if (scale.length) {
-        const g = Number(glucose);
-        if (glucose === "" || glucose === null || glucose === undefined || !Number.isFinite(g) || g <= 0) {
-            rapida = { status: "missing" };
-        } else {
-            const range = scale.find((f) => g >= f.min && g <= f.max);
-            const min = scale[0].min;
-            const max = scale[scale.length - 1].max;
-            if (range) rapida = { status: "ok", units: range.units, range };
-            else if (g < min) rapida = { status: "below", min, max };
-            else if (g > max) rapida = { status: "above", min, max };
-            else rapida = { status: "gap", min, max }; // valor entre faixas (ex.: decimal)
-        }
-    }
+    const rapida = rapidaScale.length ? doseFromScale(rapidaScale, glucose) : null;
+    let basal = null;
+    if (basalScale.length) basal = doseFromScale(basalScale, glucose);
+    else if (fixed) basal = { status: "fixed", units: fixed.units };
 
-    return { basal: basalDose ? basalDose.units : null, rapida, scale };
+    return { basal, rapida, rapidaScale, basalScale, needsGlucose: rapidaScale.length > 0 || basalScale.length > 0 };
 }
 
 const apiError = async (response, fallback) => {

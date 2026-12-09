@@ -4,13 +4,14 @@ import PrescriptionSheet from "./PrescriptionSheet";
 import ApplicationSheet from "./ApplicationSheet";
 import { formatDateBR, getCurrentTime, getDateFromRecord, recordId, todayKey } from "../lib/glucose";
 import {
-    INSULIN_MOMENTS,
     INSULIN_MOMENT_BY_KEY,
     calculateDoses,
     createApplication,
     fetchApplications,
     formatUnits,
     momentForNow,
+    momentsFor,
+    nightMoment,
     todayApplications,
 } from "../lib/insulin";
 
@@ -111,13 +112,75 @@ function DoseCard({ title, subtitle, suggestion, applied, onRegister, tone = "bl
     );
 }
 
+const OUT_OF_TABLE = ["below", "above", "gap"];
+
+const rangeLabel = (f) => (f.min <= 0 ? `abaixo de ${f.max + 1}` : `${f.min} a ${f.max}`);
+const chipLabel = (f) => (f.min <= 0 ? `< ${f.max + 1}` : `${f.min}–${f.max}`);
+
+/** Resultado da tabela da receita (faixa encontrada, orientação, aviso fora da tabela) e a tabela com a faixa em destaque. */
+function ScaleResult({ dose, scale, name }) {
+    return (
+        <>
+            {dose.status === "ok" && (
+                <p className="text-sm text-gray-600 dark:text-gray-300">
+                    Pela receita, glicemia {dose.range.min <= 0 ? "" : "de "}
+                    <strong>{rangeLabel(dose.range)}</strong> → <strong>{formatUnits(dose.units)}</strong>
+                    {dose.range.extra ? (
+                        <>
+                            {" "}
+                            + <strong>{formatUnits(dose.range.extra.units)} de {dose.range.extra.name}</strong>
+                        </>
+                    ) : null}
+                </p>
+            )}
+            {dose.status === "ok" && dose.range.note && (
+                <p className="mt-2 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-2 text-sm font-bold text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-500/10 dark:text-emerald-200" role="note">
+                    🍎 {dose.range.note}
+                </p>
+            )}
+            {OUT_OF_TABLE.includes(dose.status) && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200" role="alert">
+                    <p className="font-bold">
+                        {dose.status === "below"
+                            ? `⚠️ Abaixo de ${dose.min} mg/dL`
+                            : dose.status === "above"
+                              ? `⚠️ Acima de ${dose.max} mg/dL`
+                              : "⚠️ Valor fora das faixas da receita"}
+                    </p>
+                    <p className="mt-1">A receita não indica dose de {name} para esse valor. Não use a calculadora: siga a orientação da equipe médica.</p>
+                </div>
+            )}
+            <div className={`mt-3 grid gap-1 text-center text-[11px] ${scale.length > 4 ? "grid-cols-3" : "grid-cols-4"}`}>
+                {scale.map((f) => {
+                    const active = dose.status === "ok" && dose.range === f;
+                    return (
+                        <div
+                            key={`${f.min}-${f.max}`}
+                            className={`rounded-lg px-1 py-1.5 ${
+                                active ? "bg-google-blue font-bold text-white dark:bg-google-blue-light" : "bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300"
+                            }`}
+                        >
+                            <div>{chipLabel(f)}</div>
+                            <div className="font-bold">
+                                {f.units} un{f.extra ? ` + ${f.extra.units}` : ""}
+                            </div>
+                            {(f.note || f.extra) && <div className="text-[10px] leading-tight opacity-80">{f.note ? "🍎" : ""}{f.extra ? ` ${f.extra.name}` : ""}</div>}
+                        </div>
+                    );
+                })}
+            </div>
+        </>
+    );
+}
+
 /**
  * Calculadora de insulina conforme a receita cadastrada, com registro do que foi aplicado.
  * `glucoseRecords`: medições (para sugerir o dextro do momento); `prefill`: última glicemia registrada agora.
  */
 export default function InsulinCalculator({ glucoseRecords, prefill, prescriptionState }) {
     const { prescription, setPrescription, loading, error: prescriptionError } = prescriptionState;
-    const [moment, setMoment] = useState(momentForNow);
+    const night = nightMoment(prescription);
+    const [moment, setMoment] = useState(() => momentForNow());
     const [glucose, setGlucose] = useState("");
     const [glucoseSource, setGlucoseSource] = useState("");
     const [apps, setApps] = useState([]);
@@ -141,10 +204,17 @@ export default function InsulinCalculator({ glucoseRecords, prefill, prescriptio
         loadApps();
     }, [loadApps]);
 
-    // Sugere o dextro do momento: a glicemia de hoje registrada para esse momento.
+    // A dose da noite segue o horário da receita (23h na receita atual).
     useEffect(() => {
+        setMoment((m) => (m === "22h" || m === "23h" ? night : m));
+    }, [night]);
+
+    // Sugere a glicemia do momento: a de hoje registrada para esse momento;
+    // à noite (22h/23h), a medição mais recente de hoje a partir das 21h.
+    useEffect(() => {
+        const isNight = moment === "22h" || moment === "23h";
         const match = glucoseRecords
-            .filter((r) => getDateFromRecord(r) === todayKey() && r.period === moment)
+            .filter((r) => getDateFromRecord(r) === todayKey() && (isNight ? (r.time || "") >= "21:00" : r.period === moment))
             .sort((a, b) => (b.time || "").localeCompare(a.time || ""))[0];
         setGlucose(match ? String(match.glucose) : "");
         setGlucoseSource(match ? `medição das ${match.time}` : "");
@@ -167,22 +237,24 @@ export default function InsulinCalculator({ glucoseRecords, prefill, prescriptio
 
     const doses = useMemo(() => calculateDoses(prescription, moment, glucose), [prescription, moment, glucose]);
     const today = useMemo(() => todayApplications(apps), [apps]);
-    const appliedToday = (kind) => {
-        const a = today.filter((x) => x.kind === kind && x.moment === moment).sort((x, y) => y.time.localeCompare(x.time))[0];
+    const appliedToday = (kind, name) => {
+        const a = today
+            .filter((x) => x.kind === kind && x.moment === moment && (!name || x.name === name))
+            .sort((x, y) => y.time.localeCompare(x.time))[0];
         return a ? `${formatUnits(a.units)} às ${a.time}` : "";
     };
 
     const register = async (kind, units, extra = {}) => {
         const saved = await createApplication({
             kind,
-            name: kind === "rapida" ? prescription?.rapida?.name : prescription?.basal?.name,
+            name: extra.name || (kind === "rapida" ? prescription?.rapida?.name : prescription?.basal?.name),
             units,
             moment,
             time: getCurrentTime(),
             ...extra,
         });
         setApps((list) => [saved, ...list]);
-        setToast(`${formatUnits(units)} de ${saved.name || "insulina"} registradas ✓`);
+        setToast(`${formatUnits(units)} de ${saved.name || "insulina"} ${units === 1 ? "registrada" : "registradas"} ✓`);
         if (navigator.vibrate) navigator.vibrate(30);
     };
 
@@ -240,7 +312,7 @@ export default function InsulinCalculator({ glucoseRecords, prefill, prescriptio
                 <>
                     {/* Momento */}
                     <div className="mb-4 grid grid-cols-4 gap-1.5" role="radiogroup" aria-label="Momento da aplicação">
-                        {INSULIN_MOMENTS.map((x) => {
+                        {momentsFor(prescription).map((x) => {
                             const selected = moment === x.key;
                             return (
                                 <button
@@ -265,22 +337,10 @@ export default function InsulinCalculator({ glucoseRecords, prefill, prescriptio
                     </div>
 
                     <div className="space-y-3">
-                        {/* Insulina rápida, pela glicemia */}
-                        {doses.rapida && (
-                            <DoseCard
-                                title={rapidaName}
-                                subtitle={minutes ? `Aplicar ${minutes} min antes do ${m.meal}` : `Antes do ${m.meal}`}
-                                suggestion={doses.rapida.status === "ok" ? doses.rapida.units : null}
-                                applied={appliedToday("rapida")}
-                                manual={["below", "above", "gap"].includes(doses.rapida.status)}
-                                onRegister={(units) =>
-                                    register("rapida", units, {
-                                        glucose: Number(glucose) || undefined,
-                                        suggested: doses.rapida.status === "ok" ? doses.rapida.units : undefined,
-                                    })
-                                }
-                            >
-                                <label className="flex items-center gap-3 rounded-xl bg-gray-50 px-3 py-2 dark:bg-gray-800">
+                        {/* Glicemia do momento (quando alguma dose depende dela) */}
+                        {doses.needsGlucose && (
+                            <div>
+                                <label className="flex items-center gap-3 rounded-2xl border-2 border-gray-200 bg-gray-50 px-4 py-2 dark:border-gray-600 dark:bg-gray-900">
                                     <span className="text-sm font-semibold text-gray-600 dark:text-gray-300">Glicemia agora</span>
                                     <input
                                         type="number"
@@ -292,74 +352,79 @@ export default function InsulinCalculator({ glucoseRecords, prefill, prescriptio
                                         }}
                                         placeholder="000"
                                         aria-label="Glicemia agora (mg/dL)"
-                                        className="w-20 flex-1 bg-transparent text-right text-2xl font-bold text-gray-900 outline-none placeholder-gray-300 dark:text-white dark:placeholder-gray-600"
+                                        className="w-20 flex-1 bg-transparent text-right text-3xl font-bold text-gray-900 outline-none placeholder-gray-300 dark:text-white dark:placeholder-gray-600"
                                     />
                                     <span className="text-xs font-semibold text-gray-400">mg/dL</span>
                                 </label>
-                                {glucoseSource && <p className="mt-1 text-xs text-gray-500 dark:text-gray-400">↳ {glucoseSource}</p>}
+                                {glucoseSource && <p className="mt-1 px-1 text-xs text-gray-500 dark:text-gray-400">↳ {glucoseSource}</p>}
+                                {doses.rapida?.status === "missing" || doses.basal?.status === "missing" ? (
+                                    <p className="mt-2 px-1 text-sm text-gray-500 dark:text-gray-400">Informe a glicemia para ver a dose da receita.</p>
+                                ) : null}
+                            </div>
+                        )}
 
-                                {doses.rapida.status === "missing" && (
-                                    <p className="mt-3 text-sm text-gray-500 dark:text-gray-400">Informe a glicemia para ver a dose da receita.</p>
-                                )}
-                                {doses.rapida.status === "ok" && (
-                                    <p className="mt-3 text-sm text-gray-600 dark:text-gray-300">
-                                        Pela receita, glicemia de <strong>{doses.rapida.range.min} a {doses.rapida.range.max}</strong> →{" "}
-                                        <strong>{formatUnits(doses.rapida.units)}</strong>
-                                    </p>
-                                )}
-                                {["below", "above", "gap"].includes(doses.rapida.status) && (
-                                    <div className="mt-3 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200" role="alert">
-                                        <p className="font-bold">
-                                            {doses.rapida.status === "below"
-                                                ? `⚠️ Abaixo de ${doses.rapida.min} mg/dL`
-                                                : doses.rapida.status === "above"
-                                                  ? `⚠️ Acima de ${doses.rapida.max} mg/dL`
-                                                  : "⚠️ Valor fora das faixas da receita"}
-                                        </p>
-                                        <p className="mt-1">
-                                            A receita não indica dose de {rapidaName} para esse valor. Não use a calculadora: siga a orientação da equipe médica.
-                                        </p>
-                                    </div>
-                                )}
-
-                                {/* Tabela da receita para o momento */}
-                                <div className="mt-3 grid grid-cols-4 gap-1 text-center text-[11px]">
-                                    {doses.scale.map((f) => {
-                                        const active = doses.rapida.status === "ok" && doses.rapida.range === f;
-                                        return (
-                                            <div
-                                                key={`${f.min}-${f.max}`}
-                                                className={`rounded-lg px-1 py-1.5 ${
-                                                    active
-                                                        ? "bg-google-blue font-bold text-white dark:bg-google-blue-light"
-                                                        : "bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300"
-                                                }`}
-                                            >
-                                                <div>
-                                                    {f.min}–{f.max}
-                                                </div>
-                                                <div className="font-bold">{f.units} un</div>
-                                            </div>
-                                        );
-                                    })}
-                                </div>
+                        {/* Insulina rápida, pela glicemia */}
+                        {doses.rapida && doses.rapida.status !== "missing" && (
+                            <DoseCard
+                                title={rapidaName}
+                                subtitle={minutes ? `Aplicar ${minutes} min antes do ${m.meal}` : `Antes do ${m.meal}`}
+                                suggestion={doses.rapida.status === "ok" ? doses.rapida.units : null}
+                                applied={appliedToday("rapida", prescription?.rapida?.name)}
+                                manual={OUT_OF_TABLE.includes(doses.rapida.status)}
+                                onRegister={(units) =>
+                                    register("rapida", units, {
+                                        glucose: Number(glucose) || undefined,
+                                        suggested: doses.rapida.status === "ok" ? doses.rapida.units : undefined,
+                                    })
+                                }
+                            >
+                                <ScaleResult dose={doses.rapida} scale={doses.rapidaScale} name={rapidaName} />
                             </DoseCard>
                         )}
 
-                        {/* Insulina basal, dose fixa */}
-                        {doses.basal != null ? (
+                        {/* Insulina basal: dose fixa ou conforme a glicemia */}
+                        {doses.basal && doses.basal.status !== "missing" ? (
                             <DoseCard
                                 title={basalName}
-                                subtitle={`Dose fixa ${m.key === "22h" ? "às 22h" : m.label.toLowerCase()}`}
-                                suggestion={doses.basal}
+                                subtitle={
+                                    doses.basal.status === "fixed"
+                                        ? `Dose fixa ${m.meal ? m.label.toLowerCase() : m.label.replace("Às", "às")}`
+                                        : `${m.meal ? m.label : m.label.replace("Às", "Às")}, conforme a glicemia`
+                                }
+                                suggestion={["fixed", "ok"].includes(doses.basal.status) ? doses.basal.units : null}
                                 applied={appliedToday("basal")}
                                 tone="violet"
-                                onRegister={(units) => register("basal", units, { suggested: doses.basal })}
-                            />
-                        ) : (
+                                manual={OUT_OF_TABLE.includes(doses.basal.status)}
+                                onRegister={(units) =>
+                                    register("basal", units, {
+                                        glucose: doses.basal.status === "fixed" ? undefined : Number(glucose) || undefined,
+                                        suggested: ["fixed", "ok"].includes(doses.basal.status) ? doses.basal.units : undefined,
+                                    })
+                                }
+                            >
+                                {doses.basal.status !== "fixed" && <ScaleResult dose={doses.basal} scale={doses.basalScale} name={basalName} />}
+                            </DoseCard>
+                        ) : !doses.basal ? (
                             <p className="px-1 text-xs text-gray-500 dark:text-gray-400">
-                                Sem {basalName} {m.key === "22h" ? "às 22h" : m.label.toLowerCase()} na receita.
+                                Sem {basalName} {m.meal ? m.label.toLowerCase() : m.label.toLowerCase()} na receita.
                             </p>
+                        ) : null}
+
+                        {/* Insulina extra da faixa (ex.: 1 UI de Fiasp) */}
+                        {doses.basal?.status === "ok" && doses.basal.range.extra && (
+                            <DoseCard
+                                title={doses.basal.range.extra.name}
+                                subtitle={`Junto com a ${basalName}, pela receita`}
+                                suggestion={doses.basal.range.extra.units}
+                                applied={appliedToday("rapida", doses.basal.range.extra.name)}
+                                onRegister={(units) =>
+                                    register("rapida", units, {
+                                        name: doses.basal.range.extra.name,
+                                        glucose: Number(glucose) || undefined,
+                                        suggested: doses.basal.range.extra.units,
+                                    })
+                                }
+                            />
                         )}
                     </div>
 
